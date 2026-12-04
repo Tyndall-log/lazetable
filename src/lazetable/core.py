@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -130,7 +131,12 @@ class PayloadManager:
     def resolve(self, handle: ParseHandle, resolver_context: ResolverContext) -> Any:
         payload_type = self.get(handle.payload_id)
         path = resolve_ref(str(handle.ref), resolver_context)
-        return payload_type.load_from_path(path, metadata=dict(handle.metadata))
+        metadata = dict(handle.metadata)
+        offset = metadata.get(PACK_OFFSET_KEY)
+        if offset is None:
+            return payload_type.load_from_path(path, metadata=metadata)
+        data = read_byte_range(path, int(offset), int(metadata["size_bytes"]))
+        return load_payload_bytes(payload_type, data, metadata=metadata)
 
 
 class RowViewManager:
@@ -159,6 +165,47 @@ class RowViewManager:
 
 DEFAULT_PAYLOAD_MANAGER = PayloadManager()
 DEFAULT_ROW_VIEW_MANAGER = RowViewManager()
+
+
+PACK_OFFSET_KEY = "pack_offset"
+"""묶음 payload의 시작 위치 metadata 키(``[payload_pack_offset]field``). 길이는 ``size_bytes``다."""
+
+
+def read_byte_range(path: Path, offset: int, length: int) -> bytes:
+    """묶음 파일에서 ``offset``부터 ``length`` 바이트를 읽는다. 모자라면 ``ValueError``다."""
+
+    with Path(path).open("rb") as handle:
+        handle.seek(offset)
+        data = handle.read(length)
+    if len(data) != length:
+        raise ValueError(
+            f"packed payload is truncated: {path} offset={offset} length={length} read={len(data)}"
+        )
+    return data
+
+
+def load_payload_bytes(payload_type: Any, data: bytes, *, metadata: dict[str, Any]) -> Any:
+    """바이트에서 payload를 연다. ``load_from_bytes``가 없으면 임시 파일로 ``load_from_path``를 부른다.
+
+    임시 파일은 부른 뒤 지우므로, 파일을 계속 붙잡는(지연 mmap 등) 타입은 ``load_from_bytes``를 구현해야 한다.
+    """
+
+    loader = getattr(payload_type, "load_from_bytes", None)
+    if loader is not None:
+        return loader(data, metadata=metadata)
+    import tempfile
+
+    suffix = "." + str(getattr(payload_type, "default_extension", "bin")).lstrip(".")
+    handle, name = tempfile.mkstemp(suffix=suffix)
+    try:
+        with os.fdopen(handle, "wb") as file:
+            file.write(data)
+        return payload_type.load_from_path(Path(name), metadata=metadata)
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
 
 
 def resolve_ref(ref: str, context: ResolverContext) -> Path:

@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .artifacts import ArtifactWriter
+from .artifacts import DEFAULT_PACK_MAX_BYTES, ArtifactWriter, payload_records_from_lowered
 from .sqlite_store import PayloadRecord, SQLiteArtifactStore
 
 
@@ -28,10 +28,14 @@ class BuildPolicy:
 class WriterConfig:
     payload_workers: int = 2
     max_pending_writes: int = 8
+    pack_max_bytes: int = DEFAULT_PACK_MAX_BYTES  # 묶음 payload 파일 하나의 최대 크기
+    pack_dedup: bool = True  # 묶음 payload에서 같은 바이트(sha256)는 한 번만 쓴다
 
     def validate(self) -> None:
         if self.payload_workers <= 0:
             raise ValueError("payload_workers must be positive")
+        if self.pack_max_bytes <= 0:
+            raise ValueError("pack_max_bytes must be positive")
         if self.max_pending_writes < self.payload_workers:
             raise ValueError("max_pending_writes must be >= payload_workers")
 
@@ -155,6 +159,7 @@ class StreamingArtifactWriter:
         self.marked_sources: set[int] = set(store.completed_sources())
         self.errors: list[BaseException] = []
         self.seen_keys: set[str] = set(store.completed_unique_keys())
+        writer.packer.seed(store.packed_payload_slots())
 
     def submit(self, source_idx: int, output_idx: int, row: dict[str, Any]) -> None:
         key = json.dumps(
@@ -186,28 +191,7 @@ class StreamingArtifactWriter:
             sort_keys=True,
             separators=(",", ":"),
         )
-        payloads: list[PayloadRecord] = []
-        for key, value in lowered.items():
-            if not key.startswith("[payload_ref]") or value is None:
-                continue
-            field = key[len("[payload_ref]") :]
-            reference = str(value)
-            marker = "/payload/"
-            relative = (
-                f"payload/{reference.split(marker, 1)[1]}"
-                if reference.startswith("art://") and marker in reference
-                else reference
-            )
-            payloads.append(
-                PayloadRecord(
-                    field_name=field,
-                    payload_id=str(lowered.get(f"[payload_id]{field}") or ""),
-                    relative_path=relative,
-                    status=str(lowered.get(f"[payload_status]{field}") or "present"),
-                    size_bytes=int(lowered.get(f"[payload_size_bytes]{field}") or 0),
-                    sha256=str(lowered.get(f"[payload_sha256]{field}") or ""),
-                )
-            )
+        payloads: list[PayloadRecord] = payload_records_from_lowered(lowered)
         return output_idx, unique_key, jsonable(lowered), payloads
 
     def _on_done(self, source_idx: int, future: Future[Any]) -> None:
@@ -268,6 +252,7 @@ class StreamingArtifactWriter:
         if pending:
             wait(pending)
         self.executor.shutdown(wait=True)
+        self.writer.close()
         if self.errors:
             raise self.errors[0]
 

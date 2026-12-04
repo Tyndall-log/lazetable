@@ -16,6 +16,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from .core import (
+    PACK_OFFSET_KEY,
     PAYLOAD_COL_RE,
     ROW_VIEW_COL_RE,
     ArtifactId,
@@ -129,8 +130,24 @@ class Payload:
 
 
 @dataclass
+class PackedPayload:
+    """행마다 파일을 만들지 않고 artifact의 묶음 파일(``payload/packs/pack-NNNNNN.bin``)에 이어 붙이는 payload.
+
+    작은 payload가 수십만 개일 때 파일 수를 줄인다. 행에는 묶음 파일 ref, 시작 위치(``pack_offset``), 길이
+    (``size_bytes``), 그 구간의 sha256이 남는다. 같은 artifact 안에서 바이트가 같으면(sha256) 한 번만 쓴다.
+    """
+
+    payload_type: "PayloadType"
+    data: Any
+    metadata: dict[str, Any] | None = None
+
+
+@dataclass
 class ExternalPayloadRef:
-    """Lazy field declaration for an already-existing external payload."""
+    """Lazy field declaration for an already-existing external payload.
+
+    다른 artifact의 묶음 payload를 가리킬 때는 ``metadata``에 ``pack_offset``, ``size_bytes``(와 ``sha256``)를 넣는다.
+    """
 
     payload_type: "PayloadType"
     ref: str
@@ -184,6 +201,11 @@ class PayloadTypeBase:
     def payload(self, data: Any, **kwargs: Any) -> Payload:
         return Payload(self, data, metadata=kwargs or None)
 
+    def packed(self, data: Any, **kwargs: Any) -> PackedPayload:
+        """묶음 파일에 이어 붙일 payload. 빠르게 쓰려면 ``dump_to_bytes``·``load_from_bytes``를 구현한다."""
+
+        return PackedPayload(self, data, metadata=kwargs or None)
+
     def external_ref(self, ref: str, **kwargs: Any) -> ExternalPayloadRef:
         return ExternalPayloadRef(self, ref=ref, metadata=kwargs or None)
 
@@ -196,6 +218,123 @@ class PayloadTypeBase:
             relative_path=relative_path,
             metadata=kwargs or None,
         )
+
+
+def dump_payload_bytes(
+    payload_type: Any, data: Any, *, metadata: dict[str, Any]
+) -> tuple[bytes, dict[str, Scalar]]:
+    """payload를 바이트로 만든다. ``dump_to_bytes``가 없으면 임시 파일로 ``dump_to_path``를 부른다."""
+
+    dumper = getattr(payload_type, "dump_to_bytes", None)
+    if dumper is not None:
+        data_bytes, extra = dumper(data, metadata=metadata)
+        return bytes(data_bytes), dict(extra or {})
+    import tempfile
+
+    suffix = "." + str(payload_type.default_extension).lstrip(".")
+    handle, name = tempfile.mkstemp(suffix=suffix)
+    os.close(handle)
+    try:
+        extra = payload_type.dump_to_path(data, Path(name), metadata=metadata)
+        return Path(name).read_bytes(), dict(extra or {})
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+
+
+PACK_DIR = "packs"
+DEFAULT_PACK_MAX_BYTES = 2 * 1024**3
+
+
+@dataclass(frozen=True, slots=True)
+class PackedSlot:
+    """묶음 파일 안 한 구간. ``relative_path``는 artifact 디렉터리 기준(``payload/packs/…``)."""
+
+    relative_path: str
+    offset: int
+    size_bytes: int
+    sha256: str
+
+
+class PackWriter:
+    """artifact의 묶음 파일에 바이트를 이어 붙인다(스레드 안전).
+
+    - 프로세스마다 새 묶음 파일부터 쓴다(재개 때 이전 파일 끝에 붙이지 않는다). 앞 실행이 쓰다 만 바이트는
+      참조되지 않을 뿐 기존 구간을 망가뜨리지 않는다.
+    - ``dedup``이면 같은 sha256은 이미 쓴 구간을 돌려준다. 재개 때는 ``seed``로 커밋된 구간을 다시 알려 준다.
+    - 한 파일이 ``max_bytes``를 넘으면 다음 파일로 넘어간다(payload 하나가 더 크면 그 파일에 혼자 담긴다).
+    """
+
+    def __init__(self, artifact_dir: Path, *, max_bytes: int = DEFAULT_PACK_MAX_BYTES, dedup: bool = True):
+        if max_bytes <= 0:
+            raise ValueError("pack max_bytes must be positive")
+        import threading
+
+        self.artifact_dir = Path(artifact_dir)
+        self.max_bytes = int(max_bytes)
+        self.dedup = dedup
+        self._lock = threading.Lock()
+        self._index: dict[str, PackedSlot] = {}
+        self._handle: Any = None
+        self._relative: str | None = None
+        self._size = 0
+        self._next_number: int | None = None
+
+    @property
+    def pack_dir(self) -> Path:
+        return self.artifact_dir / "payload" / PACK_DIR
+
+    def seed(self, slots: Any) -> None:
+        with self._lock:
+            for slot in slots:
+                self._index.setdefault(slot.sha256, slot)
+
+    def _open_next(self) -> None:
+        self._close_current()
+        self.pack_dir.mkdir(parents=True, exist_ok=True)
+        if self._next_number is None:
+            numbers = [
+                int(path.stem.split("-", 1)[1])
+                for path in self.pack_dir.glob("pack-*.bin")
+                if path.stem.split("-", 1)[1].isdigit()
+            ]
+            self._next_number = max(numbers, default=0) + 1
+        name = f"pack-{self._next_number:06d}.bin"
+        self._next_number += 1
+        self._handle = (self.pack_dir / name).open("ab")
+        self._handle.seek(0, os.SEEK_END)
+        self._size = self._handle.tell()
+        self._relative = f"payload/{PACK_DIR}/{name}"
+
+    def _close_current(self) -> None:
+        if self._handle is not None:
+            self._handle.flush()
+            os.fsync(self._handle.fileno())
+            self._handle.close()
+            self._handle = None
+
+    def append(self, data: bytes) -> PackedSlot:
+        sha = hashlib.sha256(data).hexdigest()
+        with self._lock:
+            if self.dedup and sha in self._index:
+                return self._index[sha]
+            if self._handle is None or (self._size > 0 and self._size + len(data) > self.max_bytes):
+                self._open_next()
+            offset = self._size
+            self._handle.write(data)
+            self._handle.flush()
+            self._size += len(data)
+            assert self._relative is not None
+            slot = PackedSlot(self._relative, offset, len(data), sha)
+            if self.dedup:
+                self._index[sha] = slot
+            return slot
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_current()
 
 
 @dataclass(frozen=True)
@@ -312,10 +451,10 @@ def open_artifact(
     )
     sqlite_path = artifact_dir / "artifact.sqlite"
     if sqlite_path.is_file():
-        from .sqlite_store import SQLITE_SCHEMA_VERSION, SQLiteArtifactStore
+        from .sqlite_store import SQLiteArtifactStore
 
         sqlite_store = SQLiteArtifactStore(sqlite_path)
-        sqlite_store.validate_schema(read_only=True)
+        schema_version = sqlite_store.validate_schema(read_only=True)
         stored = sqlite_store.artifact(read_only=True)
         if stored is None or stored.status != "completed":
             raise ValueError(f"artifact is not completed: {artifact_dir}")
@@ -328,7 +467,7 @@ def open_artifact(
             "artifact_name": stored.artifact_name,
             "artifact_version": stored.artifact_version,
             "storage_format": "sqlite",
-            "storage_format_version": SQLITE_SCHEMA_VERSION,
+            "storage_format_version": schema_version,
             "row_count": stored.output_row_count,
             "content_hash": stored.content_hash,
             "dependencies": sqlite_store.dependencies(),
@@ -369,9 +508,17 @@ class ArtifactWriter:
     out_dir: Path
     artifact_roots: dict[str, str] = field(default_factory=dict)
     unique_key_fields: tuple[str, ...] = ()
+    pack_max_bytes: int = DEFAULT_PACK_MAX_BYTES
+    pack_dedup: bool = True
 
     def __post_init__(self) -> None:
         self.payload_dir.mkdir(parents=True, exist_ok=True)
+        self.packer = PackWriter(self.out_dir, max_bytes=self.pack_max_bytes, dedup=self.pack_dedup)
+
+    def close(self) -> None:
+        """열린 묶음 파일을 디스크에 내리고 닫는다."""
+
+        self.packer.close()
 
     @property
     def artifact_id(self) -> ArtifactId:
@@ -431,6 +578,8 @@ class ArtifactWriter:
                 continue
             if isinstance(value, Payload):
                 lowered.update(self._lower_payload_field(key, value, row_id=row_id))
+            elif isinstance(value, PackedPayload):
+                lowered.update(self._lower_packed_field(key, value))
             elif isinstance(value, ExternalPayloadRef):
                 lowered.update(self._lower_external_payload_field(key, value))
             elif isinstance(value, SourcePayloadRef):
@@ -472,6 +621,25 @@ class ArtifactWriter:
             f"[payload_status]{field_name}": "present",
             f"[payload_sha256]{field_name}": digest.hexdigest(),
             f"[payload_size_bytes]{field_name}": path.stat().st_size,
+        }
+        for meta_key, meta_value in extra_meta.items():
+            lowered[f"[payload_{meta_key}]{field_name}"] = meta_value
+        return lowered
+
+    def _lower_packed_field(self, field_name: str, payload: PackedPayload) -> dict[str, Any]:
+        data, extra_meta = dump_payload_bytes(
+            payload.payload_type, payload.data, metadata=dict(payload.metadata or {})
+        )
+        slot = self.packer.append(data)
+        lowered: dict[str, Any] = {
+            f"[payload_id]{field_name}": str(payload.payload_type.payload_id),
+            f"[payload_ref]{field_name}": make_artifact_ref(
+                artifact_id=self.artifact_id.text, relative_path=slot.relative_path
+            ),
+            f"[payload_status]{field_name}": "present",
+            f"[payload_sha256]{field_name}": slot.sha256,
+            f"[payload_size_bytes]{field_name}": slot.size_bytes,
+            f"[payload_{PACK_OFFSET_KEY}]{field_name}": slot.offset,
         }
         for meta_key, meta_value in extra_meta.items():
             lowered[f"[payload_{meta_key}]{field_name}"] = meta_value
@@ -559,7 +727,10 @@ def write_artifact(
         unique_key_fields=tuple(unique_key_fields),
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    lowered_rows = writer.write_payload_rows(rows, row_written_callback=row_written_callback)
+    try:
+        lowered_rows = writer.write_payload_rows(rows, row_written_callback=row_written_callback)
+    finally:
+        writer.close()
     return write_lowered_artifact(
         artifact_name=artifact_name,
         artifact_version=artifact_version,
@@ -585,7 +756,7 @@ def write_lowered_artifact(
 ) -> ArtifactWriteResult:
     """이미 payload가 저장된 lowered row를 완성 SQLite artifact로 기록한다."""
 
-    from .sqlite_store import PayloadRecord, SQLiteArtifactStore
+    from .sqlite_store import SQLiteArtifactStore
 
     effective_roots = dict(artifact_roots or {})
     effective_roots.setdefault(f"{artifact_name}@{artifact_version}", str(out_dir))
@@ -622,28 +793,7 @@ def write_lowered_artifact(
     for row_idx, row in enumerate(normalized_rows):
         key_values = [row[field] for field in unique_key_fields] if unique_key_fields else [row_idx]
         unique_key = json.dumps(key_values, ensure_ascii=False, sort_keys=True)
-        payload_records: list[PayloadRecord] = []
-        for key, reference in row.items():
-            if not key.startswith("[payload_ref]") or reference is None:
-                continue
-            field = key[len("[payload_ref]") :]
-            raw_reference = str(reference)
-            marker = "/payload/"
-            relative_path = (
-                f"payload/{raw_reference.split(marker, 1)[1]}"
-                if raw_reference.startswith("art://") and marker in raw_reference
-                else raw_reference
-            )
-            payload_records.append(
-                PayloadRecord(
-                    field_name=field,
-                    payload_id=str(row.get(f"[payload_id]{field}") or ""),
-                    relative_path=relative_path,
-                    status=str(row.get(f"[payload_status]{field}") or "present"),
-                    size_bytes=int(row.get(f"[payload_size_bytes]{field}") or 0),
-                    sha256=str(row.get(f"[payload_sha256]{field}") or ""),
-                )
-            )
+        payload_records = payload_records_from_lowered(row)
         store.commit_source(row_idx, [(0, unique_key, row, payload_records)])
         final_rows.append({**row, "__unique_key__": key_values})
     content_hash = hashlib.sha256(
@@ -660,6 +810,41 @@ def write_lowered_artifact(
         table=open_artifact(out_dir),
         lowered_rows=lowered_rows,
     )
+
+
+def payload_records_from_lowered(row: Mapping[str, Any]) -> list[Any]:
+    """lowered row의 ``[payload_*]`` 열에서 SQLite payload 기록을 만든다.
+
+    이 artifact 안 payload(``art://…/payload/…``)는 artifact 디렉터리 기준 경로로, 묶음 payload는 시작 위치도 함께 둔다.
+    """
+
+    from .sqlite_store import PayloadRecord
+
+    records: list[PayloadRecord] = []
+    for key, reference in row.items():
+        if not key.startswith("[payload_ref]") or reference is None:
+            continue
+        field_name = key[len("[payload_ref]") :]
+        raw_reference = str(reference)
+        marker = "/payload/"
+        relative_path = (
+            f"payload/{raw_reference.split(marker, 1)[1]}"
+            if raw_reference.startswith("art://") and marker in raw_reference
+            else raw_reference
+        )
+        offset = row.get(f"[payload_{PACK_OFFSET_KEY}]{field_name}")
+        records.append(
+            PayloadRecord(
+                field_name=field_name,
+                payload_id=str(row.get(f"[payload_id]{field_name}") or ""),
+                relative_path=relative_path,
+                status=str(row.get(f"[payload_status]{field_name}") or "present"),
+                size_bytes=int(row.get(f"[payload_size_bytes]{field_name}") or 0),
+                sha256=str(row.get(f"[payload_sha256]{field_name}") or ""),
+                byte_offset=None if offset is None else int(offset),
+            )
+        )
+    return records
 
 
 def _normalize_metadata_value(value: Any) -> Any:

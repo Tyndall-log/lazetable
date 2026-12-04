@@ -13,7 +13,9 @@ from typing import Any, Iterator, Sequence
 from urllib.parse import quote
 
 
-SQLITE_SCHEMA_VERSION = 1
+SQLITE_SCHEMA_VERSION = 2
+# 1: 처음 판. 2: payloads.byte_offset(묶음 payload 시작 위치, NULL이면 파일 전체). 1은 읽을 수 있고, 쓰면 2로 올린다.
+SUPPORTED_SQLITE_SCHEMA_VERSIONS = (1, 2)
 
 
 def _sqlite_uri(path: PurePath, query: str) -> str:
@@ -40,6 +42,10 @@ def _sqlite_uri(path: PurePath, query: str) -> str:
     return f"file:{location}?{query}"
 
 
+def _has_column(connection: sqlite3.Connection, table: str, column: str) -> bool:
+    return any(row[1] == column for row in connection.execute(f"PRAGMA table_info({table})"))
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -60,6 +66,7 @@ class PayloadRecord:
     status: str
     size_bytes: int
     sha256: str
+    byte_offset: int | None = None  # 묶음 payload면 묶음 파일 안 시작 위치(길이는 size_bytes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +183,7 @@ class SQLiteArtifactStore:
                     status TEXT NOT NULL,
                     size_bytes INTEGER NOT NULL,
                     sha256 TEXT NOT NULL,
+                    byte_offset INTEGER,
                     PRIMARY KEY (source_idx, output_idx, field_name),
                     FOREIGN KEY (source_idx, output_idx)
                         REFERENCES raw_output_rows(source_idx, output_idx)
@@ -216,22 +224,27 @@ class SQLiteArtifactStore:
                     ON payloads(relative_path);
                 """
             )
+            if not _has_column(connection, "payloads", "byte_offset"):  # 1판 파일을 이어 쓸 때
+                connection.execute("ALTER TABLE payloads ADD COLUMN byte_offset INTEGER")
             connection.execute(
                 "INSERT INTO schema_info(key, value) VALUES('schema_version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (str(SQLITE_SCHEMA_VERSION),),
             )
 
-    def validate_schema(self, *, read_only: bool = False) -> None:
+    def validate_schema(self, *, read_only: bool = False) -> int:
+        """지원하는 schema인지 보고 그 판 번호를 돌려준다."""
+
         connection = self._connect(read_only=read_only, immutable=read_only)
         try:
             row = connection.execute(
                 "SELECT value FROM schema_info WHERE key='schema_version'"
             ).fetchone()
-            if row is None or int(row["value"]) != SQLITE_SCHEMA_VERSION:
+            if row is None or int(row["value"]) not in SUPPORTED_SQLITE_SCHEMA_VERSIONS:
                 raise ValueError(
                     f"unsupported SQLite artifact schema: {None if row is None else row['value']}"
                 )
+            return int(row["value"])
         finally:
             connection.close()
 
@@ -404,7 +417,9 @@ class SQLiteArtifactStore:
                     (source_idx, output_idx, unique_key, _encode(row)),
                 )
                 connection.executemany(
-                    "INSERT INTO payloads VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO payloads(source_idx, output_idx, field_name, payload_id, "
+                    "relative_path, status, size_bytes, sha256, byte_offset) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     [
                         (
                             source_idx,
@@ -415,6 +430,7 @@ class SQLiteArtifactStore:
                             payload.status,
                             payload.size_bytes,
                             payload.sha256,
+                            payload.byte_offset,
                         )
                         for payload in payload_records
                     ],
@@ -572,26 +588,78 @@ class SQLiteArtifactStore:
                 directory.rmdir()
         return removed
 
+    def packed_payload_slots(self) -> list[Any]:
+        """커밋된 묶음 payload 구간(재개 때 같은 바이트를 다시 쓰지 않도록 ``PackWriter``에 알려 준다)."""
+
+        from .artifacts import PackedSlot
+
+        connection = self._connect()
+        try:
+            if not _has_column(connection, "payloads", "byte_offset"):
+                return []
+            return [
+                PackedSlot(
+                    row["relative_path"],
+                    int(row["byte_offset"]),
+                    int(row["size_bytes"]),
+                    row["sha256"],
+                )
+                for row in connection.execute(
+                    "SELECT DISTINCT relative_path, byte_offset, size_bytes, sha256 FROM payloads "
+                    "WHERE byte_offset IS NOT NULL AND relative_path LIKE 'payload/%'"
+                )
+            ]
+        finally:
+            connection.close()
+
     def validate_payloads(self, artifact_dir: Path, *, verify_hash: bool = True) -> int:
+        """이 artifact 안 payload가 있고 크기·sha256이 맞는지 본다. 묶음 payload는 그 구간만 본다.
+
+        같은 구간을 여러 행이 가리키면(중복 제거) 한 번만 센다. 돌려주는 값은 확인한 파일·구간 수다.
+        """
+
         connection = self._connect(read_only=True)
         checked = 0
         try:
+            offset_column = (
+                "byte_offset"
+                if _has_column(connection, "payloads", "byte_offset")
+                else "NULL AS byte_offset"
+            )
             for row in connection.execute(
-                "SELECT relative_path, size_bytes, sha256 FROM payloads "
+                f"SELECT DISTINCT relative_path, size_bytes, sha256, {offset_column} FROM payloads "
                 "WHERE relative_path LIKE 'payload/%'"
             ):
                 path = artifact_dir / row["relative_path"]
                 if not path.is_file():
                     raise FileNotFoundError(f"payload is missing: {path}")
-                if int(row["size_bytes"]) != path.stat().st_size:
-                    raise ValueError(f"payload size mismatch: {path}")
+                size = int(row["size_bytes"])
+                offset = row["byte_offset"]
+                if offset is None:
+                    if size != path.stat().st_size:
+                        raise ValueError(f"payload size mismatch: {path}")
+                elif int(offset) + size > path.stat().st_size:
+                    raise ValueError(
+                        f"packed payload is truncated: {path} offset={offset} size={size}"
+                    )
                 if verify_hash:
                     digest = hashlib.sha256()
                     with path.open("rb") as handle:
-                        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        remaining = None if offset is None else size
+                        if offset is not None:
+                            handle.seek(int(offset))
+                        while remaining is None or remaining > 0:
+                            chunk = handle.read(
+                                1024 * 1024 if remaining is None else min(remaining, 1024 * 1024)
+                            )
+                            if not chunk:
+                                break
                             digest.update(chunk)
+                            if remaining is not None:
+                                remaining -= len(chunk)
                     if digest.hexdigest() != row["sha256"]:
-                        raise ValueError(f"payload hash mismatch: {path}")
+                        where = "" if offset is None else f" offset={offset}"
+                        raise ValueError(f"payload hash mismatch: {path}{where}")
                 checked += 1
         finally:
             connection.close()

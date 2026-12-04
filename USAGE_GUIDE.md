@@ -86,6 +86,28 @@ It tells the library:
 - which payload type should handle it
 - what raw value should be saved
 
+### `PackedPayload` (묶음 payload, 0.7.0)
+
+`Payload`는 행·칸마다 파일 하나(`payload/<row_id>/<field>.<ext>`)를 만든다. 작은 payload가 수십만 개면 파일 수가
+문제가 되므로, `payload_type.packed(data)`로 선언하면 artifact의 묶음 파일 `payload/packs/pack-NNNNNN.bin`에 이어 붙인다.
+
+```python
+row = {"mesh_id": mid, "mesh": MeshType().packed(mesh)}
+```
+
+- 행에는 묶음 파일 ref(`[payload_ref]`), 시작 위치(`[payload_pack_offset]`), 길이(`[payload_size_bytes]`),
+  그 구간의 sha256(`[payload_sha256]`)이 남는다. 읽을 때는 그 구간만 읽는다.
+- 같은 artifact 안에서 바이트가 같으면(sha256) 한 번만 쓴다(`WriterConfig(pack_dedup=False)`로 끈다).
+- 묶음 파일 하나의 최대 크기는 `WriterConfig(pack_max_bytes=...)`(기본 2 GiB). 넘으면 다음 파일로 넘어가고,
+  더 큰 payload 하나는 혼자 파일 하나를 쓴다.
+- 빠르게 쓰려면 타입에 `dump_to_bytes(data, *, metadata) -> (bytes, extra_meta)`와
+  `load_from_bytes(data, *, metadata)`를 구현한다. 없으면 임시 파일로 `dump_to_path`·`load_from_path`를 부른다
+  (이때 `load_from_path`가 파일을 계속 붙잡으면 안 된다).
+- 재개 빌드는 새 묶음 파일부터 쓰고, 이미 커밋된 구간은 다시 쓰지 않는다. 앞 실행이 쓰다 만 바이트는 참조되지 않는다.
+- 다른 artifact의 묶음 payload를 가리키려면 `external_ref(ref, pack_offset=..., size_bytes=..., sha256=...)`.
+- `SQLiteArtifactStore.validate_payloads(artifact_dir)`는 묶음 payload의 구간 길이와 sha256을 확인한다.
+- SQLite schema 2(`payloads.byte_offset`). schema 1 artifact도 그대로 열리고, 이어 쓰면 2로 올라간다.
+
 ### `ArtifactBuilderBase`
 
 `ArtifactBuilderBase` is the main build contract.

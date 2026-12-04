@@ -424,6 +424,7 @@ class ArtifactBuilderBase:
             "default": str(storage_root_path),
             f"{self.artifact_name}@{self.artifact_version}": str(out_dir),
         }
+        effective_writer_config = writer_config or WriterConfig()
         payload_writer = StreamingArtifactWriter(
             writer=ArtifactWriter(
                 artifact_name=self.artifact_name,
@@ -431,9 +432,11 @@ class ArtifactBuilderBase:
                 out_dir=staging_dir,
                 artifact_roots=artifact_roots,
                 unique_key_fields=self.primary_unique_key(),
+                pack_max_bytes=effective_writer_config.pack_max_bytes,
+                pack_dedup=effective_writer_config.pack_dedup,
             ),
             store=store,
-            config=writer_config or WriterConfig(),
+            config=effective_writer_config,
         )
         processed: set[int] = set()
         node_stats = None
