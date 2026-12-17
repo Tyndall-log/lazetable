@@ -46,11 +46,18 @@ class DatasetIndex:
         fields: list[str] | None = None,
     ) -> DatasetIndex:
         filters = dict(where or {})
+        if table.lazy_column_names:
+            needed = None if fields is None else [*fields, *filters]
+            table = table.load_columns(needed)
+        decoder = table.final_columns
         selected_columns = None
         if fields is not None:
             selected_columns = set(payload_columns_for(fields, table.table.column_names))
         records: list[DatasetRecord] = []
         for values in table.table.to_pylist():
+            values.pop("__row_order__", None)
+            if decoder is not None:
+                decoder.decode_row(values)
             if any(values.get(key) != expected for key, expected in filters.items()):
                 continue
             projected = (

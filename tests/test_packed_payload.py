@@ -96,7 +96,7 @@ def test_packed_rows_share_one_file_and_roundtrip(tmp_path: Path) -> None:
     assert [row.blob for row in table] == values
     store = SQLiteArtifactStore(out_dir / "artifact.sqlite")
     assert store.validate_payloads(out_dir) == 4  # 서로 다른 구간 4개
-    assert table.meta["storage_format_version"] == 2
+    assert table.meta["storage_format_version"] == 3
 
 
 def test_path_only_type_is_packed_through_temp_file(tmp_path: Path) -> None:

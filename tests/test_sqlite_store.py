@@ -129,7 +129,7 @@ def test_read_only_open_handles_uri_special_characters(tmp_path: Path) -> None:
 
     for immutable in (False, True):
         with closing(store._connect(read_only=True, immutable=immutable)) as connection:
-            assert connection.execute("SELECT count(*) FROM final_output_rows").fetchone()[0] == 1
+            assert connection.execute("SELECT count(*) FROM final_rows").fetchone()[0] == 1
     assert SQLiteArtifactStore(store.path).artifact(read_only=True).status == "completed"
 
 
@@ -145,7 +145,7 @@ def test_read_only_open_supports_windows_unc_path(tmp_path: Path) -> None:
     unc_store = SQLiteArtifactStore(unc)
     assert unc_store.artifact(read_only=True).status == "completed"
     with closing(unc_store._connect(read_only=True, immutable=True)) as connection:
-        assert connection.execute("SELECT count(*) FROM final_output_rows").fetchone()[0] == 1
+        assert connection.execute("SELECT count(*) FROM final_rows").fetchone()[0] == 1
 
 
 def test_orphan_cleanup_removes_unreferenced_payload(tmp_path: Path) -> None:

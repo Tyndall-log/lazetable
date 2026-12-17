@@ -467,8 +467,10 @@ class LazyTable:
         row_view_manager: RowViewManager | None = None,
         resolver_context: ResolverContext | None = None,
         context: Mapping[str, Any] | None = None,
+        final_columns: Any = None,
     ) -> None:
         self._table = table
+        self._final_columns = final_columns
         self._artifact_id = artifact_id
         self._path = Path(path) if path is not None else None
         self._meta = dict(meta or {})
@@ -491,6 +493,7 @@ class LazyTable:
         row_view_manager: RowViewManager | None = None,
         resolver_context: ResolverContext | None = None,
         context: Mapping[str, Any] | None = None,
+        final_columns: Any = None,
     ) -> "LazyTable":
         return cls(
             table,
@@ -501,6 +504,74 @@ class LazyTable:
             row_view_manager=row_view_manager,
             resolver_context=resolver_context,
             context=context,
+            final_columns=final_columns,
+        )
+
+    def _derive(self, table: pa.Table, final_columns: Any = ...) -> "LazyTable":
+        return LazyTable.from_table(
+            table,
+            artifact_id=self._artifact_id,
+            path=self._path,
+            meta=self._meta,
+            payload_manager=self._payload_manager,
+            row_view_manager=self._row_view_manager,
+            resolver_context=self._resolver_context,
+            context=self._context,
+            final_columns=self._final_columns if final_columns is ... else final_columns,
+        )
+
+    @property
+    def final_columns(self) -> Any:
+        """완성 artifact의 칸 정보(``columnar.FinalColumns``). 큰 칸 읽기에 쓴다."""
+
+        return self._final_columns
+
+    @property
+    def lazy_column_names(self) -> tuple[str, ...]:
+        """아직 Arrow 표에 없는 큰 칸 이름."""
+
+        columns = self._final_columns
+        if columns is None:
+            return ()
+        present = set(self._table.column_names)
+        return tuple(name for name in columns.lazy_names if name not in present)
+
+    @property
+    def column_names(self) -> list[str]:
+        """논리 칸 이름(큰 칸 포함, ``__row_order__`` 제외)."""
+
+        names = [name for name in self._table.column_names if name != "__row_order__"]
+        return names + list(self.lazy_column_names)
+
+    def load_columns(self, names: Iterable[str] | None = None) -> "LazyTable":
+        """큰 칸을 순서대로 한 번 훑어 Arrow 열로 붙인 새 표. ``None``이면 모든 큰 칸."""
+
+        pending = self.lazy_column_names
+        wanted = pending if names is None else tuple(n for n in names if n in pending)
+        if not wanted:
+            return self
+        columns = self._final_columns
+        orders = self._table.column("__row_order__").to_pylist()
+        total = int(self._meta.get("row_count") or (max(orders, default=-1) + 1))
+        total = max(total, max(orders, default=-1) + 1)
+        table = self._table
+        for name in wanted:
+            table = table.append_column(name, columns.scan_arrow(name, orders, total))
+        return self._derive(table)
+
+    def _rows(self, table: pa.Table) -> list[dict[str, Any]]:
+        rows = table.to_pylist()
+        if self._final_columns is not None:
+            self._final_columns.complete_rows(rows)
+        return rows
+
+    def _parsed(self, values: Mapping[str, Any]) -> ParsedRow:
+        return ParsedRow(
+            values,
+            payload_manager=self._payload_manager,
+            row_view_manager=self._row_view_manager,
+            resolver_context=self._resolver_context,
+            context=self._context,
         )
 
     @classmethod
@@ -551,6 +622,7 @@ class LazyTable:
         sandbox_registry: SandboxRegistry | None = None,
         path_resolution: PathResolution | None = None,
         root_overrides: RootOverrides | None = None,
+        prefetch: bool = False,
     ) -> "LazyTable":
         from .artifacts import open_artifact
 
@@ -560,6 +632,7 @@ class LazyTable:
             sandbox_registry=sandbox_registry,
             path_resolution=path_resolution,
             root_overrides=root_overrides,
+            prefetch=prefetch,
         )
 
     @property
@@ -622,7 +695,7 @@ class LazyTable:
         payload는 각자 열 때의 경로 규칙으로 그대로 해석된다.
         """
 
-        from .artifacts import ArtifactJoin, join_arrow_tables
+        from .artifacts import ArtifactJoin, _merged_final_columns, join_arrow_tables
 
         def keys(value: str | tuple[str, ...] | list[str] | None) -> tuple[str, ...]:
             if value is None:
@@ -635,6 +708,7 @@ class LazyTable:
         spec = ArtifactJoin(
             child_on=left, parent_on=right, prefix=prefix, rename=dict(rename or {}), how=how
         )
+        other = other.load_columns()
         joined = join_arrow_tables(self._table, other.table, spec)
         roots = {**other.resolver_context.artifact_roots, **self._resolver_context.artifact_roots}
         meta = self.meta
@@ -653,20 +727,16 @@ class LazyTable:
                 self._resolver_context.root_overrides,
             ),
             context=self._context,
+            final_columns=_merged_final_columns(self, other, spec),
         )
 
     def count_rows(self) -> int:
         return self._table.num_rows
 
-    def iter_rows(self) -> Iterator[ParsedRow]:
-        for row in self._table.to_pylist():
-            yield ParsedRow(
-                row,
-                payload_manager=self._payload_manager,
-                row_view_manager=self._row_view_manager,
-                resolver_context=self._resolver_context,
-                context=self._context,
-            )
+    def iter_rows(self, batch_size: int = 1000) -> Iterator[ParsedRow]:
+        for start in range(0, self._table.num_rows, batch_size):
+            for row in self._rows(self._table.slice(start, batch_size)):
+                yield self._parsed(row)
 
     def materialize_rows(self) -> list[ParsedRow]:
         return list(self.iter_rows())
@@ -700,36 +770,15 @@ class LazyTable:
 
     def __getitem__(self, index: int | slice) -> ParsedRow | "LazyTable":
         if isinstance(index, slice):
-            start = 0 if index.start is None else index.start
-            stop = len(self) if index.stop is None else index.stop
-            step = 1 if index.step is None else index.step
-            rows = (
-                self._table.to_pylist()[index]
-                if step != 1
-                else self._table.slice(start, max(0, stop - start)).to_pylist()
-            )
-            return LazyTable.from_table(
-                pa.Table.from_pylist(rows),
-                artifact_id=self._artifact_id,
-                path=self._path,
-                meta=self._meta,
-                payload_manager=self._payload_manager,
-                row_view_manager=self._row_view_manager,
-                resolver_context=self._resolver_context,
-                context=self._context,
-            )
+            positions = range(len(self))[index]
+            if positions.step == 1:
+                return self._derive(self._table.slice(positions.start, len(positions)))
+            return self._derive(self._table.take(pa.array(list(positions), type=pa.int64())))
         if index < 0:
             index += len(self)
         if index < 0 or index >= len(self):
             raise IndexError(index)
-        row = self._table.slice(index, 1).to_pylist()[0]
-        return ParsedRow(
-            row,
-            payload_manager=self._payload_manager,
-            row_view_manager=self._row_view_manager,
-            resolver_context=self._resolver_context,
-            context=self._context,
-        )
+        return self._parsed(self._rows(self._table.slice(index, 1))[0])
 
     def first_row(self) -> ParsedRow:
         if len(self) == 0:
@@ -758,7 +807,10 @@ class LazyTable:
             self._meta,
             ensure_ascii=False,
         ).encode("utf-8")
-        table = self._table.replace_schema_metadata(metadata)
+        table = self.load_columns().table
+        if "__row_order__" in table.column_names:
+            table = table.drop_columns(["__row_order__"])
+        table = table.replace_schema_metadata(metadata)
         pq.write_table(table, target, compression=compression)
         return target
 

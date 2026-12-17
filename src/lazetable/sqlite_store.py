@@ -6,16 +6,21 @@ import json
 import hashlib
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePath
-from typing import Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Sequence
 from urllib.parse import quote
 
+if TYPE_CHECKING:
+    from .columnar import FinalColumns
 
-SQLITE_SCHEMA_VERSION = 2
-# 1: 처음 판. 2: payloads.byte_offset(묶음 payload 시작 위치, NULL이면 파일 전체). 1은 읽을 수 있고, 쓰면 2로 올린다.
-SUPPORTED_SQLITE_SCHEMA_VERSIONS = (1, 2)
+
+SQLITE_SCHEMA_VERSION = 3
+# 1: 처음 판. 2: payloads.byte_offset(묶음 payload 시작 위치, NULL이면 파일 전체).
+# 3: 완성 행을 칸별 SQL 열로(final_rows + final_col_*, columnar.py). 1·2는 빌드 저널만 이어 쓸 수 있고,
+#    완성본을 열려면 ``python -m lazetable.migrate``로 바꾼다.
+SUPPORTED_SQLITE_SCHEMA_VERSIONS = (1, 2, 3)
 
 
 def _sqlite_uri(path: PurePath, query: str) -> str:
@@ -197,12 +202,6 @@ class SQLiteArtifactStore:
                     occurred_at TEXT NOT NULL,
                     FOREIGN KEY (source_idx) REFERENCES source_rows(source_idx)
                         ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS final_output_rows (
-                    row_order INTEGER PRIMARY KEY,
-                    unique_key TEXT NOT NULL UNIQUE,
-                    row_json TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS statistics (
@@ -484,18 +483,19 @@ class SQLiteArtifactStore:
         metadata: dict[str, Any],
         statistics: dict[str, dict[str, Any]],
         content_hash: str,
+        lazy_columns: Any = "auto",
     ) -> None:
+        from .columnar import write_final
+
         now = _now()
         with self.transaction() as connection:
-            connection.execute("DELETE FROM final_output_rows")
-            connection.execute("DELETE FROM statistics")
-            connection.executemany(
-                "INSERT INTO final_output_rows VALUES(?, ?, ?)",
-                [
-                    (index, _encode(row.get("__unique_key__", index)), _encode(row))
-                    for index, row in enumerate(rows)
-                ],
+            specs = write_final(
+                connection,
+                rows,
+                [_encode(row.get("__unique_key__", index)) for index, row in enumerate(rows)],
+                lazy_columns=lazy_columns,
             )
+            connection.execute("DELETE FROM statistics")
             connection.executemany(
                 "INSERT INTO statistics VALUES(?, ?, ?)",
                 [
@@ -504,6 +504,7 @@ class SQLiteArtifactStore:
                     for key, value in values.items()
                 ],
             )
+            stored_metadata = {**metadata, "final_columns": [asdict(spec) for spec in specs]}
             connection.execute(
                 """
                 UPDATE artifact
@@ -511,20 +512,51 @@ class SQLiteArtifactStore:
                     content_hash=?, metadata_json=?, updated_at=?, completed_at=?
                 WHERE singleton=1
                 """,
-                (len(rows), content_hash, _encode(metadata), now, now),
+                (len(rows), content_hash, _encode(stored_metadata), now, now),
             )
 
+    def final_columns(self) -> "FinalColumns":
+        from .columnar import FinalColumns, specs_from_metadata
+
+        artifact = self.artifact(read_only=True)
+        specs = None if artifact is None else specs_from_metadata(artifact.metadata)
+        if specs is None:
+            raise ValueError(
+                f"옛 완성 행 형식(행 JSON)이라 열 수 없음: {self.path} "
+                "→ python -m lazetable.migrate <artifact 폴더>"
+            )
+        return FinalColumns(self.path, specs)
+
     def final_rows(self) -> list[dict[str, Any]]:
-        connection = self._connect(read_only=True, immutable=True)
+        """모든 완성 행(``__unique_key__`` 포함, 모든 칸). 검증·테스트용."""
+
+        from .columnar import ROW_ORDER
+
+        columns = self.final_columns()
+        table = columns.read_inline_table(with_row_order=True)
+        rows = table.to_pylist()
+        orders = [row[ROW_ORDER] for row in rows]
         try:
-            return [
-                _decode(row["row_json"], {})
-                for row in connection.execute(
-                    "SELECT row_json FROM final_output_rows ORDER BY row_order"
-                )
+            lazy = columns.fetch(columns.lazy_names, orders) if columns.lazy_names else {}
+        finally:
+            columns.close()
+        connection = columns.open_connection()
+        try:
+            keys = [
+                _decode(row[0], None)
+                for row in connection.execute("SELECT unique_key FROM final_rows ORDER BY row_order")
             ]
         finally:
             connection.close()
+        result = []
+        for index, row in enumerate(rows):
+            row.pop(ROW_ORDER)
+            for name, values in lazy.items():
+                row[name] = values[index]
+            columns.decode_row(row, skip=lazy)
+            row["__unique_key__"] = keys[index]
+            result.append(row)
+        return result
 
     def statistics(self) -> dict[str, dict[str, Any]]:
         connection = self._connect(read_only=True, immutable=True)

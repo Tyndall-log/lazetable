@@ -108,6 +108,30 @@ row = {"mesh_id": mid, "mesh": MeshType().packed(mesh)}
 - `SQLiteArtifactStore.validate_payloads(artifact_dir)`는 묶음 payload의 구간 길이와 sha256을 확인한다.
 - SQLite schema 2(`payloads.byte_offset`). schema 1 artifact도 그대로 열리고, 이어 쓰면 2로 올라간다.
 
+### 칸별 완성 행과 큰 칸 (0.8.0)
+
+완성 행은 칸마다 SQL 열로 저장한다(SQLite schema 3). 열 때 JSON을 풀지 않고 가벼운 칸만 읽는다.
+
+- 본 표 `final_rows(row_order, unique_key, c0000, ...)`: 가벼운 칸. 칸 이름·타입은
+  `artifact.metadata_json`의 `final_columns`.
+- 큰 칸: 평균 값이 1 KiB보다 크고 합이 4 MiB보다 큰 str·bytes·json 칸. 칸마다
+  `final_col_<sql>(row_order, value)` 표에 zstd(레벨 3)로 압축해 둔다.
+- `LazyTable.table`(Arrow)에는 큰 칸이 없고 숨은 칸 `__row_order__`가 있다. 행을 꺼낼 때
+  (`t[i]`, `for row in t`) 큰 칸을 1,000행 묶음으로 읽는다. 자르기·조인 뒤에도 따라간다.
+- `t.load_columns(["slots_json"])`은 그 칸을 순서대로 한 번 훑어 Arrow 열로 붙인 새 표,
+  `LazyTable.open(path, prefetch=True)`는 열 때 모든 큰 칸을 읽는다(전체를 여러 번 도는 학습용).
+- `t.column_names`는 큰 칸을 포함한 논리 칸 이름이다.
+- 타입이 섞인 칸(예: int와 str)은 JSON 글로 저장하고 행으로 꺼낼 때 원래 값으로 푼다.
+
+0.7 이하 artifact(행 JSON `final_output_rows`)는 열리지 않는다. 다시 빌드하지 않고 바꾼다.
+
+```powershell
+uv run python -m lazetable.migrate <artifact 폴더> [<artifact 폴더> ...]
+```
+
+변환은 `artifact.sqlite` 안에서만 하고(저널·payload·content_hash 그대로), 모든 행을 원래 행과
+대조한다. 정본 case 표(36,991행, 행 JSON 2.7 GB)는 91초, NAS에서 열기는 34.2초 → 0.7초.
+
 ### `ArtifactBuilderBase`
 
 `ArtifactBuilderBase` is the main build contract.
@@ -309,7 +333,7 @@ def finalize_manifest(self, rows, **kwargs):
 ```
 
 Transform 결과는 `raw_output_rows`에 그대로 남고, 후처리 결과와 통계는 하나의
-SQLite transaction으로 `final_output_rows`와 `statistics`에 기록된다. 후처리 중
+SQLite transaction으로 완성 행 표(`final_rows`·`final_col_*`)와 `statistics`에 기록된다. 후처리 중
 중단되면 raw output 전체에서 후처리를 다시 실행한다.
 
 Payload는 transform worker 안에서 저장하지 않는다. process worker에서 저장하면

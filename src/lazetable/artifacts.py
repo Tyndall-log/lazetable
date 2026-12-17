@@ -426,8 +426,11 @@ def open_artifact(
     sandbox_registry: SandboxRegistry | None = None,
     path_resolution: PathResolution | None = None,
     root_overrides: RootOverrides | None = None,
+    prefetch: bool = False,
 ) -> LazyTable:
     """완성 SQLite artifact를 연다.
+
+    큰 칸(lazy)은 Arrow 표에 넣지 않고 행을 꺼낼 때 읽는다. ``prefetch=True``면 열 때 모두 읽는다.
 
     ``path_resolution="relative"``(store가 없을 때의 기본값)는 payload ref를 실제로 연
     artifact 디렉터리와 그 저장 루트 기준으로 해석하고, ``"absolute"``는 artifact에
@@ -458,10 +461,8 @@ def open_artifact(
         stored = sqlite_store.artifact(read_only=True)
         if stored is None or stored.status != "completed":
             raise ValueError(f"artifact is not completed: {artifact_dir}")
-        rows = sqlite_store.final_rows()
-        columns = sorted({key for row in rows for key in row if key != "__unique_key__"})
-        normalized = [{key: row.get(key) for key in columns} for row in rows]
-        manifest = pa.Table.from_pylist(normalized)
+        final_columns = sqlite_store.final_columns()
+        manifest = final_columns.read_inline_table(with_row_order=bool(final_columns.lazy_names))
         meta = {
             **stored.metadata,
             "artifact_name": stored.artifact_name,
@@ -482,7 +483,10 @@ def open_artifact(
             sandbox_registry=sandbox_registry,
             path_resolution=resolution,
             root_overrides=overrides,
+            final_columns=final_columns,
         )
+        if prefetch:
+            table = table.load_columns()
         if not join_parents:
             return table
         return join_parent_tables(
@@ -991,6 +995,7 @@ def _join_parent_child(
             f"dependency join is required for auto-join: {dependency.artifact_name}@{dependency.artifact_version}"
         )
 
+    parent = parent.load_columns()
     try:
         joined_manifest = join_arrow_tables(child.table, parent.table, dependency.join)
     except (ColumnConflictError, JoinKeyError) as error:
@@ -1017,7 +1022,24 @@ def _join_parent_child(
             child_context.root_overrides,
         ),
         context=child.context,
+        final_columns=_merged_final_columns(child, parent, dependency.join),
     )
+
+
+def _merged_final_columns(child: LazyTable, parent: LazyTable, join: ArtifactJoin) -> Any:
+    """자식의 큰 칸 정보에 부모 json 칸(붙은 이름)을 더한다."""
+
+    parent_columns = parent.final_columns
+    if parent_columns is None or not parent_columns.json_names:
+        return child.final_columns
+    mapping = joined_parent_fields(parent.table.column_names, join)
+    renamed = {mapping[name] for name in parent_columns.json_names if name in mapping}
+    from .columnar import FinalColumns
+
+    base = child.final_columns
+    if base is None:
+        return FinalColumns.json_only(renamed)
+    return base.with_extra_json(renamed)
 
 
 def logical_field(column: str) -> str:
@@ -1156,6 +1178,7 @@ def _table_from_artifact_parts(
     sandbox_registry: SandboxRegistry | None,
     path_resolution: PathResolution = "relative",
     root_overrides: Mapping[str, str] | None = None,
+    final_columns: Any = None,
 ) -> LazyTable:
     merged_context = {
         "artifact_root": str(path.parent.parent),
@@ -1183,6 +1206,7 @@ def _table_from_artifact_parts(
         meta=meta,
         resolver_context=resolver_context,
         context=merged_context,
+        final_columns=final_columns,
     )
 
 
