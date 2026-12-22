@@ -54,7 +54,7 @@ class DatasetIndex:
         if fields is not None:
             selected_columns = set(payload_columns_for(fields, table.table.column_names))
         records: list[DatasetRecord] = []
-        for values in table.table.to_pylist():
+        for values in table._table.to_pylist():
             values.pop("__row_order__", None)
             if decoder is not None:
                 decoder.decode_row(values)

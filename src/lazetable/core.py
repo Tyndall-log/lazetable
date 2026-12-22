@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
@@ -453,6 +453,15 @@ class ParsedRow:
         return self.resolve(field)
 
 
+def _sql_array(values: Sequence[Any]) -> pa.Array:
+    """SQL 결과 열 → Arrow. SQLite는 열마다 타입이 섞일 수 있어 안 되면 글로."""
+
+    try:
+        return pa.array(list(values))
+    except (pa.ArrowInvalid, pa.ArrowTypeError):
+        return pa.array([None if value is None else str(value) for value in values], type=pa.string())
+
+
 class LazyTable:
     """Unified table object for persisted artifacts and joined logical views."""
 
@@ -637,6 +646,10 @@ class LazyTable:
 
     @property
     def table(self) -> pa.Table:
+        """Arrow 표(가벼운 칸). 내부 행 번호 ``__row_order__``는 뺀다."""
+
+        if "__row_order__" in self._table.column_names:
+            return self._table.drop_columns(["__row_order__"])
         return self._table
 
     @property
@@ -779,6 +792,107 @@ class LazyTable:
         if index < 0 or index >= len(self):
             raise IndexError(index)
         return self._parsed(self._rows(self._table.slice(index, 1))[0])
+
+    # ---- SQL 질의(완성 artifact) ----
+
+    def _query_columns(self) -> Any:
+        columns = self._final_columns
+        if columns is None or columns.sqlite_path is None or "__row_order__" not in self._table.column_names:
+            raise ValueError("SQL 질의는 완성 SQLite artifact에서 연 표만 가능(조인·transform 결과 제외)")
+        return columns
+
+    def connect(self, *, view: str = "rows", attach: Mapping[str, "LazyTable"] | None = None) -> Any:
+        """읽기 전용 ``sqlite3`` 연결. 이 표는 ``view`` 이름의 뷰(논리 칸 이름), ``attach``의 표는 각 이름의 뷰.
+
+        이 객체에서 거른 행과 관계없이 artifact의 모든 행이 보인다. 쓰기는 막혀 있다.
+        """
+
+        columns = self._query_columns()
+        others = {name: table._query_columns() for name, table in (attach or {}).items()}
+        return columns.open_query_connection(view=view, attach=others)
+
+    def query(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] = (),
+        *,
+        attach: Mapping[str, "LazyTable"] | None = None,
+    ) -> pa.Table:
+        """SQL을 실행해 결과를 Arrow 표로. 이 표는 ``rows``, ``attach``의 표는 각 이름으로 보인다.
+
+        예: ``t.query('SELECT kind, count(*) n FROM rows GROUP BY kind')``.
+        """
+
+        connection = self.connect(attach=attach)
+        try:
+            cursor = connection.execute(sql, params)
+            names = [item[0] for item in cursor.description or ()]
+            records = cursor.fetchall()
+        finally:
+            connection.close()
+        columns = list(zip(*records)) if records else [()] * len(names)
+        return pa.table({name: _sql_array(values) for name, values in zip(names, columns)})
+
+    def where(
+        self,
+        condition: str,
+        params: Sequence[Any] | Mapping[str, Any] = (),
+        *,
+        attach: Mapping[str, "LazyTable"] | None = None,
+    ) -> "LazyTable":
+        """SQL 조건에 맞는 행만 남긴 표(지금 순서 유지). 조건은 ``rows`` 뷰 칸으로 쓴다.
+
+        예: ``t.where('source = ? AND read_status != ?', ['exocad', 'ok'])``.
+        """
+
+        result = self.query(
+            f'SELECT "__row_order__" FROM rows WHERE {condition}', params, attach=attach
+        )
+        return self._take_orders(result.column(0).to_pylist() if result.num_columns else [])
+
+    def _take_orders(self, orders: Iterable[int]) -> "LazyTable":
+        import pyarrow.compute as pc
+
+        wanted = pa.array(sorted(set(orders)), type=pa.int64())
+        mask = pc.is_in(self._table.column("__row_order__"), value_set=wanted)
+        return self._derive(self._table.filter(mask))
+
+    def get(self, *key: Any, default: Any = ..., **fields: Any) -> ParsedRow:
+        """한 행 꺼내기. 위치 인자는 빌더 ``unique_keys[0]`` 값(고유 키 인덱스), 키워드는 칸 = 값.
+
+        예: ``t.get("abc")``, ``t.get(source="exocad", case_key="...")``.
+        행이 없으면 ``default``(주지 않으면 ``KeyError``), 키워드로 여러 행이면 ``ValueError``.
+        """
+
+        if bool(key) == bool(fields):
+            raise TypeError("get은 고유 키 값(위치 인자) 또는 칸=값(키워드) 중 하나만")
+        if key:
+            import json
+
+            text = json.dumps(list(key), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            result = self.query('SELECT "__row_order__" FROM rows WHERE "__unique_key__" = ?', [text])
+        else:
+            clauses = []
+            values = []
+            for name, value in fields.items():
+                quoted = '"' + name.replace('"', '""') + '"'
+                if value is None:
+                    clauses.append(f"{quoted} IS NULL")
+                else:
+                    clauses.append(f"{quoted} = ?")
+                    values.append(int(value) if isinstance(value, bool) else value)
+            result = self.query(
+                f'SELECT "__row_order__" FROM rows WHERE {" AND ".join(clauses)} LIMIT 2', values
+            )
+        orders = result.column(0).to_pylist() if result.num_columns else []
+        if len(orders) > 1:
+            raise ValueError(f"여러 행이 맞음: {fields}")
+        found = self._take_orders(orders)
+        if len(found) == 0:
+            if default is ...:
+                raise KeyError(key or fields)
+            return default
+        return found[0]
 
     def first_row(self) -> ParsedRow:
         if len(self) == 0:

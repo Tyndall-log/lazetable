@@ -197,11 +197,13 @@ def write_final(
     unique_keys: Sequence[str],
     *,
     lazy_columns: LazyColumnsOption = "auto",
+    index_columns: Sequence[Sequence[str]] = (),
     threads: int | None = None,
 ) -> list[ColumnSpec]:
     """옛 완성 표를 지우고 새 표를 만든다. 호출하는 쪽 트랜잭션 안에서 쓴다."""
 
     specs = plan_columns(rows, lazy_columns=lazy_columns)
+    index_sql = plan_indexes(specs, index_columns)
     drop_final_tables(connection)
     inline = [spec for spec in specs if spec.storage == "inline" and spec.kind != "null"]
     column_sql = "".join(f", {spec.sql} {_SQL_TYPE[spec.kind]}" for spec in inline)
@@ -217,6 +219,8 @@ def write_final(
             for index, row in enumerate(rows)
         ),
     )
+    for name, columns in index_sql:
+        connection.execute(f"CREATE INDEX {name} ON final_rows({', '.join(columns)})")
     workers = threads or min(16, os.cpu_count() or 4)
     out: list[ColumnSpec] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -242,6 +246,84 @@ def write_final(
                 ColumnSpec(**{**asdict(spec), "stored_bytes": stored})
             )
     return out
+
+
+def normalize_index_columns(index_columns: Iterable[Any]) -> list[tuple[str, ...]]:
+    """``"a"`` 또는 ``("a", "b")`` 목록 → 튜플 목록(중복 제거, 순서 유지)."""
+
+    out: list[tuple[str, ...]] = []
+    for item in index_columns:
+        key = (item,) if isinstance(item, str) else tuple(item)
+        if not key or not all(isinstance(name, str) and name for name in key):
+            raise ValueError(f"index_columns 항목이 잘못됨: {item!r}")
+        if key not in out:
+            out.append(key)
+    return out
+
+
+def plan_indexes(
+    specs: Sequence[ColumnSpec], index_columns: Iterable[Any]
+) -> list[tuple[str, tuple[str, ...]]]:
+    """선언된 인덱스 → (SQL 인덱스 이름, SQL 열 이름들). 본 표(가벼운 칸)만 가능."""
+
+    by_name = {spec.name: spec for spec in specs}
+    planned: list[tuple[str, tuple[str, ...]]] = []
+    for position, key in enumerate(normalize_index_columns(index_columns)):
+        columns: list[str] = []
+        for name in key:
+            spec = by_name.get(name)
+            if spec is None:
+                raise ValueError(f"index_columns에 없는 칸: {name}")
+            if spec.storage != "inline":
+                raise ValueError(f"큰 칸(lazy)에는 인덱스를 둘 수 없음: {name}")
+            if spec.kind == "null":
+                continue  # 값이 하나도 없는 칸은 SQL 열이 없다
+            columns.append(spec.sql)
+        if columns:
+            planned.append((f"final_idx_{position:03d}", tuple(columns)))
+    return planned
+
+
+def _quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _unz(blob: bytes | None) -> bytes | None:
+    if blob is None:
+        return None
+    import zstandard
+
+    return zstandard.ZstdDecompressor().decompress(blob)
+
+
+def _unz_text(blob: bytes | None) -> str | None:
+    data = _unz(blob)
+    return None if data is None else data.decode("utf-8")
+
+
+def view_sql(specs: Sequence[ColumnSpec], *, schema: str, view: str) -> str:
+    """논리 칸 이름으로 된 임시 뷰. 큰 칸은 ``row_order``로 붙이고 풀어서 보인다."""
+
+    select = [f"r.row_order AS {_quote(ROW_ORDER)}", f"r.unique_key AS {_quote(UNIQUE_KEY)}"]
+    joins: list[str] = []
+    for spec in specs:
+        if spec.storage == "inline":
+            value = "NULL" if spec.kind == "null" else f"r.{spec.sql}"
+        else:
+            alias = f"l_{spec.sql}"
+            joins.append(
+                f" LEFT JOIN {schema}.final_col_{spec.sql} AS {alias} ON {alias}.row_order = r.row_order"
+            )
+            raw = f"{alias}.value"
+            if spec.codec == "zstd":
+                value = f"unz({raw})" if spec.kind == "bytes" else f"unz_text({raw})"
+            else:
+                value = raw
+        select.append(f"{value} AS {_quote(spec.name)}")
+    return (
+        f"CREATE TEMP VIEW {_quote(view)} AS SELECT {', '.join(select)} "
+        f"FROM {schema}.final_rows AS r{''.join(joins)}"
+    )
 
 
 class FinalColumns:
@@ -310,6 +392,40 @@ class FinalColumns:
         if connection is not None:
             connection.close()
             self._local.connection = None
+
+    def open_query_connection(
+        self, *, view: str = "rows", attach: Mapping[str, "FinalColumns"] | None = None
+    ) -> sqlite3.Connection:
+        """읽기 전용 질의 연결. 이 표는 ``view``, ``attach``의 각 표는 그 이름의 뷰로 보인다.
+
+        - 칸 이름은 논리 이름(인용 필요: ``"[payload_ref]mesh"``), ``__row_order__``·``__unique_key__`` 포함.
+        - 큰 칸은 풀어서(str·json은 글, bytes는 BLOB) 보인다. 쓰지 않는 큰 칸은 풀지 않는다.
+        - ``unz(blob)``·``unz_text(blob)`` 함수와 SQLite JSON 함수를 쓸 수 있다.
+        """
+
+        from .sqlite_store import _sqlite_uri
+
+        connection = self.open_connection()
+        try:
+            connection.create_function("unz", 1, _unz, deterministic=True)
+            connection.create_function("unz_text", 1, _unz_text, deterministic=True)
+            connection.execute(view_sql(self.specs, schema="main", view=view))
+            for index, (name, other) in enumerate((attach or {}).items()):
+                if other.sqlite_path is None:
+                    raise ValueError(f"SQLite 경로가 없는 표는 붙일 수 없음: {name}")
+                if name == view:
+                    raise ValueError(f"뷰 이름이 겹침: {name}")
+                schema = f"a{index}"
+                connection.execute(
+                    f"ATTACH DATABASE ? AS {schema}",
+                    (_sqlite_uri(Path(other.sqlite_path), "mode=ro&immutable=1"),),
+                )
+                connection.execute(view_sql(other.specs, schema=schema, view=name))
+            connection.execute("PRAGMA query_only=1")
+        except BaseException:
+            connection.close()
+            raise
+        return connection
 
     def _decompressor(self) -> Any:
         decompressor = getattr(self._local, "decompressor", None)

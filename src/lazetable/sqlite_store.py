@@ -484,8 +484,11 @@ class SQLiteArtifactStore:
         statistics: dict[str, dict[str, Any]],
         content_hash: str,
         lazy_columns: Any = "auto",
+        index_columns: Any = (),
     ) -> None:
-        from .columnar import write_final
+        from .columnar import normalize_index_columns, write_final
+
+        indexes = normalize_index_columns(index_columns)
 
         now = _now()
         with self.transaction() as connection:
@@ -494,6 +497,7 @@ class SQLiteArtifactStore:
                 rows,
                 [_encode(row.get("__unique_key__", index)) for index, row in enumerate(rows)],
                 lazy_columns=lazy_columns,
+                index_columns=indexes,
             )
             connection.execute("DELETE FROM statistics")
             connection.executemany(
@@ -504,7 +508,11 @@ class SQLiteArtifactStore:
                     for key, value in values.items()
                 ],
             )
-            stored_metadata = {**metadata, "final_columns": [asdict(spec) for spec in specs]}
+            stored_metadata = {
+                **metadata,
+                "final_columns": [asdict(spec) for spec in specs],
+                "final_indexes": [list(key) for key in indexes],
+            }
             connection.execute(
                 """
                 UPDATE artifact

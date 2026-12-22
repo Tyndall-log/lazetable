@@ -611,6 +611,34 @@ Notes:
 
 ---
 
+## Example 7: SQL 질의 (0.9)
+
+완성 artifact는 SQLite 파일이라 SQL로 질의할 수 있다. 연결은 읽기 전용이고, 표는 논리 칸 이름으로 된 뷰
+`rows`로 보인다(`__row_order__`·`__unique_key__` 포함). 큰 칸(lazy)은 풀어서 보이며 쓰지 않으면 풀지 않는다.
+
+```python
+t = LazyTable.open(path)
+t.query("SELECT source, count(*) AS n FROM rows GROUP BY source")   # → pyarrow.Table
+t.query("SELECT json_extract(doc, '$.i') FROM rows WHERE n = ?", [7])
+t.where("source = ? AND read_status != 'ok'", ["exocad"])           # → LazyTable(순서 유지, 다시 where 가능)
+t.get("abc")                         # unique_keys[0] 값으로 한 행(UNIQUE 인덱스)
+t.get(source="b", n=4)               # 칸=값으로 한 행(여러 행이면 ValueError)
+t.query("SELECT r.id, o.label FROM rows r JOIN other o USING(id)", attach={"other": other_table})
+con = t.connect()                    # sqlite3 연결을 직접(뷰 rows, 함수 unz·unz_text)
+```
+
+- 질의는 artifact의 모든 행을 본다. `where`의 결과만 지금 표(이미 거른 행)와 겹친다.
+- 조인(`join_parents`)·`transform` 결과는 질의할 수 없다. 부모 표는 `attach`로 붙인다.
+- payload 칸은 SQL 안에서 참조 정보(글)로만 보인다. 바이트는 행에서 연다.
+
+인덱스는 빌더에서 선언한다. 완성 표는 읽기 전용이라 열 때 만들 수 없다.
+
+```python
+class CaseBuilder(ArtifactBuilderBase):
+    unique_keys = [("row_key",)]
+    index_columns = ["source", ("source", "read_status")]   # 가벼운 칸만, 행·content_hash는 그대로
+```
+
 ## Current Limitations
 
 These parts are still draft-level:

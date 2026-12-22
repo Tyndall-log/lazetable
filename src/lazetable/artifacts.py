@@ -462,7 +462,7 @@ def open_artifact(
         if stored is None or stored.status != "completed":
             raise ValueError(f"artifact is not completed: {artifact_dir}")
         final_columns = sqlite_store.final_columns()
-        manifest = final_columns.read_inline_table(with_row_order=bool(final_columns.lazy_names))
+        manifest = final_columns.read_inline_table(with_row_order=True)
         meta = {
             **stored.metadata,
             "artifact_name": stored.artifact_name,
@@ -997,7 +997,7 @@ def _join_parent_child(
 
     parent = parent.load_columns()
     try:
-        joined_manifest = join_arrow_tables(child.table, parent.table, dependency.join)
+        joined_manifest = join_arrow_tables(child._table, parent._table, dependency.join)
     except (ColumnConflictError, JoinKeyError) as error:
         raise type(error)(
             f"{dependency.artifact_name}@{dependency.artifact_version} 부모 조인: {error}"

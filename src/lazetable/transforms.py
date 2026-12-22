@@ -162,6 +162,8 @@ class ArtifactBuilderBase:
     artifact_name: str = ""
     artifact_version: str = ""
     unique_keys: list[tuple[str, ...]] = []
+    # 완성 표에 SQLite 인덱스를 둘 칸(``"a"`` 또는 ``("a", "b")``). 가벼운 칸만. 행·content_hash는 그대로.
+    index_columns: list[str | tuple[str, ...]] = []
     dependencies: list[ArtifactDependency] = []
     required_sandbox_keys: tuple[str, ...] = ()
     executor_config: ExecutorConfig = ExecutorConfig()
@@ -560,6 +562,7 @@ class ArtifactBuilderBase:
                 },
                 statistics=finalize_result.statistics,
                 content_hash=content_hash,
+                index_columns=self.index_columns,
             )
             store.checkpoint_and_close()
             if stage_store is not None:
